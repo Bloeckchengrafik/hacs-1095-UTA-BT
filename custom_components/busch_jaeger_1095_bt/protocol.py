@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as dt
 import hmac
 import math
 import os
 import struct
 import time
+from zoneinfo import ZoneInfo
 
 from bleak.exc import BleakError
 from cryptography.hazmat.primitives import cmac
@@ -66,15 +68,147 @@ def input_write(index, value, destination=0x0201):
     return bytes.fromhex("11000400fff0") + struct.pack(">HB", destination, len(apdu) - 1) + apdu
 
 
-def setpoint_read(destination=0x0201):
-    """APK getDataPointValue(channel=1, output index=2, isInput=false).
+def output_read(index, destination=0x0201):
+    """APK getDataPointValue(channel=1, output index, isInput=false).
 
     TelegramFactory::getDataPointValue (0x509e22c) selects property DF,
     service 01, then appends the one-based channel and output index.
-    Output 2 is the effective setpoint for the supported function CF mapping.
     """
-    apdu = bytes.fromhex("02c700df000103000102")
+    if not 1 <= index <= 255:
+        raise ValueError("Output index must be between 1 and 255")
+    apdu = bytes.fromhex("02c700df0001030001") + bytes([index])
     return bytes.fromhex("11000400fff0") + struct.pack(">HB", destination, len(apdu) - 1) + apdu
+
+
+def setpoint_read(destination=0x0201):
+    """Output 2 is the effective setpoint for the supported function CF mapping."""
+    return output_read(2, destination)
+
+
+# NotificationFlags bit of the device status word (free@home Next: fpcServerUnlocked).
+# After a power cycle the bit is clear: the device accepts the session, RPC
+# telegrams and group traffic, but ignores every function property command
+# (output_read, input_write) until its address is written again by serial.
+FLAG_FPC_UNLOCKED = 0x0002
+
+
+def heartbeat_request(addresses=(0x0201,)):
+    """APK rpcHeartbeatRequest as standard broadcast (GEPDeviceConnector::readRuntimeData).
+
+    The device answers with one group telegram carrying all its output values,
+    including the status word with FLAG_FPC_UNLOCKED. Works while locked.
+    """
+    apdu = bytes.fromhex("02fd000201") + bytes(address & 0xFF for address in addresses)
+    return bytes.fromhex("11001c80fff00000") + bytes([len(apdu) - 1]) + apdu
+
+
+def serial_address_write(serial, address, domain, rf_channel):
+    """IndividualAddressSerialNumber_Write (APCI 3DE) with the values the device already has.
+
+    This is what FastDeviceConnector::unlockFpcServer sends. On hardware the
+    device only applies it as an L_Data broadcast (message code 11); with the
+    APK's message code 4C it merely forwards the frame to the radio network.
+    serial is the 6-byte device serial, domain the installation's domain address.
+    """
+    serial = bytes(serial)
+    if len(serial) != 6:
+        raise ValueError("Device serial must contain 6 bytes")
+    apdu = bytes.fromhex("03de") + serial + struct.pack(">HH", address, domain)
+    apdu += bytes([2, 5, rf_channel])
+    return bytes.fromhex("11001080fff00000") + bytes([len(apdu) - 1]) + apdu
+
+
+def _date_time(moment):
+    return struct.pack(">BBH", moment.day, moment.month, moment.year) + bytes(
+        [moment.second, moment.minute, moment.hour, 0]
+    )
+
+
+def _offset_minutes(moment, zone):
+    return int(moment.astimezone(zone).utcoffset().total_seconds() // 60)
+
+
+def _transitions(start, zone, count):
+    """Next UTC offset changes after start, to the minute."""
+    found, moment, offset = [], start, _offset_minutes(start, zone)
+    limit = start + dt.timedelta(days=366 * 3)
+    while len(found) < count and moment < limit:
+        following = moment + dt.timedelta(days=1)
+        if _offset_minutes(following, zone) != offset:
+            low, high = moment, following
+            while high - low > dt.timedelta(minutes=1):
+                middle = low + (high - low) / 2
+                if _offset_minutes(middle, zone) == offset:
+                    low = middle
+                else:
+                    high = middle
+            high = high.replace(second=0, microsecond=0)
+            offset = _offset_minutes(high, zone)
+            found.append((high, offset))
+        moment = following
+    return found
+
+
+def time_info(now, zone, latitude, longitude, destination=0x0201):
+    """APK rpcSetTimeInfo payload of BtTaskController::startWriteTimeInformation.
+
+    UTC date and time, the current UTC offset, the next three offset changes
+    and the location rounded to whole degrees. now must be timezone-aware.
+    """
+    if isinstance(zone, str):
+        zone = ZoneInfo(zone)
+    now = now.astimezone(dt.UTC).replace(microsecond=0)
+    payload = _date_time(now) + _date_time(now) + struct.pack(">h", _offset_minutes(now, zone))
+    for moment, offset in _transitions(now, zone, 3):
+        payload += _date_time(moment) + struct.pack(">h", offset)
+    payload += bytes([1]) + struct.pack(">hb", round(longitude), round(latitude))
+    apdu = bytes.fromhex("02fd000204") + payload
+    return bytes.fromhex("11000c00fff0") + struct.pack(">HB", destination, len(apdu) - 1) + apdu
+
+
+# Output datapoints of channel 1 (function CF), read with output_read().
+# Pairing IDs and semantics follow the ABB free@home local API reference for
+# room temperature controllers. Indices 1-5 and 9 were checked on hardware by
+# changing setpoint, Eco and on/off at the device; 6, 7, 8, 10 and 11 answer
+# but never changed and stay undecoded. Indices above 11 do not answer.
+OUTPUTS = {
+    1: ("actuating_value_heating", "percent", 0x0030),
+    2: ("setpoint", "temperature", 0x0033),
+    3: ("relative_setpoint", "temperature", 0x0034),
+    4: ("controller_on", "bool", 0x0038),
+    5: ("status", "status", 0x0036),
+    9: ("measured_temperature", "temperature", 0x0130),
+}
+
+# AL_STATE_INDICATION (0x0036) bitmask, ABB free@home local API reference.
+STATUS_BITS = {
+    0x01: "comfort",
+    0x02: "standby",
+    0x04: "eco",
+    0x08: "building_protection",
+    0x10: "dew_alarm",
+    0x20: "heating_mode",  # set = heating, unset = cooling
+    0x40: "inactive",  # set = currently neither heating nor cooling
+    0x80: "frost_alarm",
+}
+
+
+def decode_status(raw):
+    """Return the named flags of a status indication byte."""
+    return {name: bool(raw & bit) for bit, name in STATUS_BITS.items()}
+
+
+def decode_value(kind, value):
+    """Decode a datapoint value by kind; None if the payload does not fit."""
+    if kind == "temperature" and len(value) == 2:
+        return round(knx_float(value), 3)
+    if kind == "percent" and len(value) == 1:
+        return round(value[0] * 100 / 255, 1)
+    if kind == "bool" and len(value) == 1:
+        return bool(value[0] & 1)
+    if kind == "status" and len(value) == 1:
+        return value[0]
+    return None
 
 
 def knx_float(data):
@@ -83,6 +217,106 @@ def knx_float(data):
     if raw & 0x8000:
         mantissa -= 2048
     return 0.01 * mantissa * (1 << ((raw >> 11) & 15))
+
+
+# Device parameters of channel 1 live under function property D1, addressed by
+# a running index (not by the free@home parameter id). Read is service 01,
+# write is service 81, both with the same payload layout as the datapoints.
+# The order matches the parameter list of the free@home Next app for a
+# 1095 UTA-BT (firmware 1.3.1) configured as "room temperature control with
+# underfloor heating". Other functions may expose a different list.
+#
+# index: (name, kind, lowest, highest)
+PARAMETERS = {
+    1: ("comfort_setpoint", "temperature", 15.0, 30.0),
+    2: ("eco_setpoint", "temperature", 10.0, 30.0),
+    3: ("temperature_correction", "temperature", -10.0, 10.0),
+    4: ("limit_setpoint", "choice", None, None),
+    5: ("maximum_setpoint", "temperature", 10.0, 30.0),
+    6: ("minimum_setpoint", "temperature", 10.0, 30.0),
+    7: ("unknown_7", "raw", None, None),
+    8: ("unknown_8", "raw", None, None),
+    9: ("led_brightness_night", "percent", 0, 100),
+    10: ("led_brightness_day", "percent", 0, 100),
+    11: ("display_switch_off", "choice", None, None),
+    12: ("controller_type", "choice", None, None),
+    13: ("pwm_period", "seconds", 600, 1800),
+    14: ("malfunction_output", "percent", 0, 100),
+    15: ("contact_type", "choice", None, None),
+    16: ("external_input", "choice", None, None),
+}
+
+# Writes confirmed on hardware (value accepted, read back, effect observed).
+# The other numeric parameters share the encoding but were only read.
+PARAMETERS_WRITE_VERIFIED = frozenset({1, 9, 10, 13})
+
+# Choice values seen on hardware. Only the listed value of each parameter was
+# observed; the remaining options of the app are not mapped yet.
+PARAMETER_CHOICES = {
+    "limit_setpoint": {2: "yes"},
+    "display_switch_off": {5: "never"},
+    "controller_type": {1: "pwm"},
+    "contact_type": {2: "currentless_closed"},
+    "external_input": {1: "eco"},
+}
+
+
+def parameter_read(index, destination=0x0201):
+    """Read one parameter of channel 1: property D1, service 01."""
+    if not 1 <= index <= 255:
+        raise ValueError("Parameter index must be between 1 and 255")
+    apdu = bytes.fromhex("02c700d10001030001") + bytes([index])
+    return bytes.fromhex("11000400fff0") + struct.pack(">HB", destination, len(apdu) - 1) + apdu
+
+
+def parameter_write(index, value, destination=0x0201):
+    """Write one parameter of channel 1: property D1, service 81."""
+    if not 1 <= index <= 255:
+        raise ValueError("Parameter index must be between 1 and 255")
+    body = struct.pack(">HB", 1, index) + value
+    apdu = bytes.fromhex("02c700d10081") + bytes([len(body)]) + body
+    return bytes.fromhex("11000400fff0") + struct.pack(">HB", destination, len(apdu) - 1) + apdu
+
+
+def encode_knx_float(value):
+    """Encode a KNX 2-byte float (DPT 9) with 0.01 resolution."""
+    mantissa, exponent = int(math.floor(value * 100 + 0.5)), 0
+    while not -2048 <= mantissa <= 2047:
+        mantissa = int(math.floor(mantissa / 2 + 0.5))
+        exponent += 1
+    if exponent > 15:
+        raise ValueError("Value does not fit a KNX float")
+    return struct.pack(">H", (0x8000 if mantissa < 0 else 0) | (exponent << 11) | (mantissa & 0x7FF))
+
+
+def decode_parameter(index, raw):
+    """Decode a parameter value; unknown indexes and kinds stay bytes."""
+    name, kind, _low, _high = PARAMETERS.get(index, (None, "raw", None, None))
+    if kind == "temperature" and len(raw) == 2:
+        return round(knx_float(raw), 2)
+    if kind == "percent" and len(raw) == 1:
+        return int(raw[0] * 100 / 255 + 0.5)
+    if kind == "seconds" and len(raw) == 2:
+        return int.from_bytes(raw, "big")
+    if kind == "choice" and len(raw) == 1:
+        return PARAMETER_CHOICES.get(name, {}).get(raw[0], raw[0])
+    return bytes(raw)
+
+
+def encode_parameter(index, value):
+    """Encode and range-check a value for a numeric parameter."""
+    if index not in PARAMETERS:
+        raise ValueError(f"Parameter {index} is not known")
+    name, kind, low, high = PARAMETERS[index]
+    if kind not in ("temperature", "percent", "seconds"):
+        raise ValueError(f"Parameter {name} has no verified encoding; write raw bytes instead")
+    if not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f"Parameter {name} must be between {low} and {high}")
+    if kind == "temperature":
+        return encode_knx_float(value)
+    if kind == "percent":
+        return bytes([int(value * 255 / 100 + 0.5)])
+    return struct.pack(">H", int(value))
 
 
 def function_reply(plaintext):
@@ -116,7 +350,29 @@ def function_reply(plaintext):
     }
 
 
-def state_reports(plaintext):
+# Group addresses are assigned per free@home installation. These defaults
+# belong to the installation the protocol was first validated with; pass
+# your own mapping to Thermostat(groups=...) or to state_reports().
+DEFAULT_GROUPS = {
+    0x704B: "measured_temperature",
+    0x6467: "setpoint",
+    0x3F71: "temperature_offset",
+    0x8FFD: "eco",
+}
+
+GROUP_KINDS = {
+    "measured_temperature": "temperature",
+    "setpoint": "temperature",
+    "temperature_offset": "temperature",
+    "relative_setpoint": "temperature",
+    "actuating_value_heating": "percent",
+    "controller_on": "bool",
+    "status": "status",
+}
+
+
+def group_telegrams(plaintext):
+    """Return every (group address, value bytes) pair of a group telegram."""
     # TelegramService extended header (bit 7) carries two optional bytes.
     # Then strip the 3-byte Bluetooth envelope, as native onPacketReceived does.
     if not plaintext or plaintext[0] & 3 != 3:
@@ -125,7 +381,7 @@ def state_reports(plaintext):
     frame = plaintext[offset:]
     if len(frame) < 11 or frame[0] not in (0x11, 0x29) or frame[1] != 0 or not frame[3] & 0x80:
         return []
-    reports = []
+    telegrams = []
     pos = 6
     while pos + 3 <= len(frame):
         address = int.from_bytes(frame[pos : pos + 2], "big")
@@ -135,20 +391,30 @@ def state_reports(plaintext):
             break
         apdu = frame[pos : pos + size]
         pos += size
-        value = apdu[2:]
-        if address in (0x704B, 0x6467, 0x3F71) and len(value) == 2:
-            name = {
-                0x704B: "measured_temperature",
-                0x6467: "setpoint",
-                0x3F71: "temperature_offset",
-            }[address]
+        telegrams.append((address, apdu[2:]))
+    return telegrams
+
+
+def state_reports(plaintext, groups=None):
+    """Decode group telegrams whose address is in groups (default DEFAULT_GROUPS)."""
+    groups = DEFAULT_GROUPS if groups is None else groups
+    reports = []
+    for address, value in group_telegrams(plaintext):
+        name = groups.get(address)
+        if name == "eco" and len(value) == 1:
+            # The eco group carries the status indication byte; bit 2 is Eco.
             reports.append(
-                {"name": name, "value": round(knx_float(value), 3), "group": f"{address:04x}"}
+                {
+                    "name": "eco",
+                    "value": bool(value[0] & 4),
+                    "raw": value[0],
+                    "group": f"{address:04x}",
+                }
             )
-        elif address == 0x8FFD and len(value) == 1:
-            reports.append(
-                {"name": "eco", "value": bool(value[0] & 4), "raw": value[0], "group": "8ffd"}
-            )
+            continue
+        decoded = decode_value(GROUP_KINDS.get(name), value) if name else None
+        if decoded is not None:
+            reports.append({"name": name, "value": decoded, "group": f"{address:04x}"})
     return reports
 
 
@@ -172,11 +438,19 @@ class Thermostat:
     """
 
     def __init__(
-        self, address, secret, destination=0x0201, on_event=None, raw=False, connection_factory=None
+        self,
+        address,
+        secret,
+        destination=0x0201,
+        on_event=None,
+        raw=False,
+        connection_factory=None,
+        groups=None,
     ):
         if len(secret) != 32:
             raise ValueError("ACS secret must contain 32 bytes")
         self.address, self.secret, self.destination = address, bytes(secret), destination
+        self.groups = DEFAULT_GROUPS if groups is None else dict(groups)
         self.on_event, self.raw = on_event, raw
         self._connection_factory = connection_factory
         self.state = {}
@@ -190,6 +464,8 @@ class Thermostat:
         self._tx_counter = 0
         self._rx_counter = -1
         self._pending = None
+        self._collect = None
+        self._collected = asyncio.Event()
         self._lock = asyncio.Lock()
         self._failure = None
         self._shared = None
@@ -382,9 +658,17 @@ class Thermostat:
                     reply["datapoint_index"],
                 ) == key and not future.done():
                     future.set_result(reply)
-        for report in state_reports(normalized):
+        for report in state_reports(normalized, self.groups):
             self.state[report["name"]] = report["value"]
             self._emit("state", **report)
+        telegrams = group_telegrams(normalized)
+        if self._collect is not None:
+            self._collect.update(telegrams)
+            if len(telegrams) > 2:  # the heartbeat reply, not a single push
+                self._collected.set()
+        for address, value in telegrams:
+            if address not in self.groups:
+                self._emit("group_report", group=f"{address:04x}", hex=value.hex())
 
     async def _receive_loop(self):
         try:
@@ -457,21 +741,76 @@ class Thermostat:
             input_write(index, value, self.destination), index, "0xda", "0x81"
         )
 
-    async def read_setpoint(self):
-        """Read the actual effective target without writing temperature or mode."""
+    async def send_telegram(self, frame):
+        """Send one telegram that has no matched reply (RPC, broadcast)."""
+        async with self._lock:
+            if not self._reader or self._failure:
+                raise ProtocolError(f"Connection is not usable: {self._failure}")
+            counter = self._tx_counter
+            self._tx_counter += 1
+            packet = encrypt_packet(
+                bytes.fromhex("03020000") + frame, self._shared, self._iv_suffix, counter
+            )
+            self._emit("telegram", counter=counter, frame=frame.hex())
+            try:
+                await self._send(packet, DATA_IN_UUID)
+            except BaseException:
+                self._failure = ProtocolError("Send failed; reconnect before another command")
+                raise
+
+    async def heartbeat(self, timeout=3.0):
+        """Ask for all output values; return {group address: value bytes}.
+
+        Works while the device is locked after a power cycle. Group addresses
+        are installation-specific; the caller maps them.
+        """
+        self._collect = {}
+        self._collected.clear()
+        try:
+            await self.send_telegram(heartbeat_request((self.destination,)))
+            try:
+                await asyncio.wait_for(self._collected.wait(), timeout)
+            except TimeoutError as exc:
+                raise ProtocolError("No heartbeat reply") from exc
+            return dict(self._collect)
+        finally:
+            self._collect = None
+
+    async def unlock(self, serial, domain, rf_channel, settle=1.0):
+        """Rewrite the device address by serial; clears the lock after a power cycle."""
+        await self.send_telegram(serial_address_write(serial, self.destination, domain, rf_channel))
+        await asyncio.sleep(settle)
+
+    async def set_time(self, zone, latitude, longitude):
+        """Set clock, daylight-saving table and rounded location, as the app does."""
+        now = dt.datetime.now(dt.UTC)
+        await self.send_telegram(time_info(now, zone, latitude, longitude, self.destination))
+
+    async def read_output_raw(self, index):
+        """Read one output datapoint of channel 1 and return its value bytes."""
         async with self._lock:
             reply = await self._request(
-                setpoint_read(self.destination), 2, "0xdf", "0x01", reject_errors=False
+                output_read(index, self.destination), index, "0xdf", "0x01", reject_errors=False
             )
-            if reply["result_code"] & 128:
-                raise ReadbackError(f"Setpoint read rejected: {reply['result_name']}")
-            value = bytes.fromhex(reply["value"])
-            if len(value) != 2:
-                raise ReadbackError("Setpoint read returned an invalid temperature payload")
-            temperature = round(knx_float(value), 3)
-            self.state["setpoint"] = temperature
-            self._emit("state", name="setpoint", value=temperature, source="readback")
-            return temperature
+        if reply["result_code"] & 128:
+            raise ReadbackError(f"Output {index} read rejected: {reply['result_name']}")
+        return bytes.fromhex(reply["value"])
+
+    async def read_output(self, index):
+        """Read and decode a known output (see OUTPUTS); updates state."""
+        if index not in OUTPUTS:
+            raise ValueError(f"Output {index} has no known decoding; use read_output_raw")
+        name, kind, _pairing = OUTPUTS[index]
+        value = decode_value(kind, await self.read_output_raw(index))
+        if value is None:
+            raise ReadbackError(f"Output {index} returned an invalid {kind} payload")
+        self.state[name] = value
+        self._emit("state", name=name, value=value, source="readback")
+        return value
+
+    async def read_setpoint(self):
+        """Read the actual effective target without writing temperature or mode."""
+        return await self.read_output(2)
 
     async def set_temperature(self, celsius):
         """Set absolute Celsius temperature; hardware accepts 21 and 21.5.
@@ -496,6 +835,76 @@ class Thermostat:
         async with self._lock:
             operations = [(6, True), (5, True)] if enabled else [(5, False), (6, True)]
             return [await self._write_input(index, bytes([value])) for index, value in operations]
+
+    async def set_power(self, on):
+        """Switch the controller on (comfort/eco as before) or off (protection mode).
+
+        Input 6 is the controller on/off request (pairing 0x0042). Verified on
+        hardware: 0 drops the setpoint to frost protection and output 4 to 0;
+        1 restores the previous mode and setpoint.
+        """
+        async with self._lock:
+            return await self._write_input(6, b"\x01" if on else b"\x00")
+
+    async def read_parameter_raw(self, index):
+        """Read one parameter; return (value bytes, further indexes follow)."""
+        async with self._lock:
+            reply = await self._request(
+                parameter_read(index, self.destination), index, "0xd1", "0x01", reject_errors=False
+            )
+        if reply["result_code"] & 128:
+            raise ReadbackError(f"Parameter {index} read rejected: {reply['result_name']}")
+        return bytes.fromhex(reply["value"]), reply["result_code"] == 2
+
+    async def read_parameter(self, index):
+        """Read and decode one parameter (see PARAMETERS)."""
+        raw, _more = await self.read_parameter_raw(index)
+        return decode_parameter(index, raw)
+
+    async def read_parameters(self, limit=64):
+        """Read the whole parameter list of channel 1 as {name: value}.
+
+        The device flags every index but the last with FurtherIndexesAvailable.
+        Indexes without an entry in PARAMETERS are returned as parameter_<n>.
+        """
+        values = {}
+        for index in range(1, limit + 1):
+            raw, more = await self.read_parameter_raw(index)
+            name = PARAMETERS[index][0] if index in PARAMETERS else f"parameter_{index}"
+            values[name] = decode_parameter(index, raw)
+            if not more:
+                break
+        return values
+
+    async def write_parameter(self, parameter, value, *, allow_unverified=False):
+        """Write one parameter by name or index, then read it back.
+
+        Numbers are range-checked and encoded by kind. Pass bytes to write a
+        raw value. Anything outside PARAMETERS_WRITE_VERIFIED, and every raw
+        write, needs allow_unverified=True: those writes were not confirmed on
+        hardware and a wrong value may change how the thermostat regulates.
+        """
+        if isinstance(parameter, str):
+            matches = [i for i, entry in PARAMETERS.items() if entry[0] == parameter]
+            if not matches:
+                raise ValueError(f"Unknown parameter {parameter}")
+            index = matches[0]
+        else:
+            index = parameter
+        raw_write = isinstance(value, (bytes, bytearray))
+        encoded = bytes(value) if raw_write else encode_parameter(index, value)
+        if (raw_write or index not in PARAMETERS_WRITE_VERIFIED) and not allow_unverified:
+            raise ValueError(f"Writing parameter {index} is not verified on hardware")
+        async with self._lock:
+            await self._request(
+                parameter_write(index, encoded, self.destination), index, "0xd1", "0x81"
+            )
+        stored, _more = await self.read_parameter_raw(index)
+        if stored != encoded:
+            raise ReadbackError(
+                f"Parameter {index} reads back {stored.hex()} after writing {encoded.hex()}"
+            )
+        return decode_parameter(index, stored)
 
     async def listen(self, seconds):
         deadline = asyncio.get_running_loop().time() + seconds
