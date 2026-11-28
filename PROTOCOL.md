@@ -74,3 +74,45 @@ The app's connect sequence (`FastDeviceConnector`), reproduced on hardware:
 The APK builds the address write with message code `4C`. Sent that way over BLE the device only forwards the frame to the radio network (it echoes it with its own source address) and stays locked. As an `L_Data` standard broadcast (message code `11`, like the heartbeat) the device applies it and the flag changes to unlocked.
 
 `Thermostat.heartbeat()`, `unlock()` and `set_time()` wrap these telegrams.
+
+# Device parameters
+
+Found by read-only probing on a 1095 UTA-BT, firmware 1.3.1, configured as "room temperature control with underfloor heating"; not taken from the APK.
+
+## Property D1
+
+The settings shown under "Parameters" in the app are a list on channel 1, reached through function property `D1`. The frames mirror the datapoint frames (`DA` inputs, `DF` outputs):
+
+    read   02 c7 00 d1 00 01 03 | 00 01 | index
+    write  02 c7 00 d1 00 81 len | 00 01 | index | value
+
+The index is a running number starting at 1, not the free@home parameter id (`0146` for the comfort setpoint is not accepted). A read reply carries result `02` (FurtherIndexesAvailable) for every index but the last, which answers `00`; one past the end answers `FF`. A write is acknowledged with result `02`, service `81` and no value. Probing the neighbours `D0`–`EF` with the same read payload returned CommandNotSupported for all but `D1`, `DA`, `DF` and `E1` (InvalidPayloadSize, not investigated).
+
+## Parameter list
+
+The order equals the order in the app.
+
+| Index | Parameter | Encoding | Observed | Write |
+|---|---|---|---|---|
+| 1 | Comfort setpoint | KNX float, °C | 22.5 | verified |
+| 2 | Eco setpoint | KNX float, °C | 19.0 | not tested |
+| 3 | Temperature correction | KNX float, K | 0.0 | not tested |
+| 4 | Limit setpoint temperature | 1 byte | 2 = yes | not tested |
+| 5 | Maximum setpoint | KNX float, °C | 30.0 | not tested |
+| 6 | Minimum setpoint | KNX float, °C | 10.0 | not tested |
+| 7 | unknown, not shown by the app | 2 bytes | `0578` | – |
+| 8 | unknown, not shown by the app | 2 bytes | `8288` | – |
+| 9 | LED switch-on brightness night | 1 byte, 255 = 100 % | 100 % | verified |
+| 10 | LED switch-on brightness day | 1 byte, 255 = 100 % | 100 % | verified |
+| 11 | Display switch-off time | 1 byte | 5 = never | not tested |
+| 12 | Controller type | 1 byte | 1 = PWM | not tested |
+| 13 | PWM period | uint16, seconds | 1800 | verified |
+| 14 | Behaviour on malfunction | 1 byte, 255 = 100 % | 30 % | not tested |
+| 15 | Contact type | 1 byte | 2 = currentless closed | not tested |
+| 16 | External input function | 1 byte | 1 = eco | not tested |
+
+"Verified" means the value was written, read back, and its effect seen: the effective setpoint (output 2) followed the comfort setpoint, the LED dimmed, and the app showed the new PWM period. At night only index 9 changed the LED. The "Function" selection of the app is not part of this list. The floor temperature limits and the external sensor type of the other functions were not seen; 7 and 8 may belong to them.
+
+## Client
+
+`Thermostat.read_parameters()` walks the list, `read_parameter()` reads one entry, `write_parameter()` range-checks, writes and reads back. Writes outside the verified set, and raw byte writes, need `allow_unverified=True`.

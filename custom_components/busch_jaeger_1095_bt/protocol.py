@@ -219,6 +219,106 @@ def knx_float(data):
     return 0.01 * mantissa * (1 << ((raw >> 11) & 15))
 
 
+# Device parameters of channel 1 live under function property D1, addressed by
+# a running index (not by the free@home parameter id). Read is service 01,
+# write is service 81, both with the same payload layout as the datapoints.
+# The order matches the parameter list of the free@home Next app for a
+# 1095 UTA-BT (firmware 1.3.1) configured as "room temperature control with
+# underfloor heating". Other functions may expose a different list.
+#
+# index: (name, kind, lowest, highest)
+PARAMETERS = {
+    1: ("comfort_setpoint", "temperature", 15.0, 30.0),
+    2: ("eco_setpoint", "temperature", 10.0, 30.0),
+    3: ("temperature_correction", "temperature", -10.0, 10.0),
+    4: ("limit_setpoint", "choice", None, None),
+    5: ("maximum_setpoint", "temperature", 10.0, 30.0),
+    6: ("minimum_setpoint", "temperature", 10.0, 30.0),
+    7: ("unknown_7", "raw", None, None),
+    8: ("unknown_8", "raw", None, None),
+    9: ("led_brightness_night", "percent", 0, 100),
+    10: ("led_brightness_day", "percent", 0, 100),
+    11: ("display_switch_off", "choice", None, None),
+    12: ("controller_type", "choice", None, None),
+    13: ("pwm_period", "seconds", 600, 1800),
+    14: ("malfunction_output", "percent", 0, 100),
+    15: ("contact_type", "choice", None, None),
+    16: ("external_input", "choice", None, None),
+}
+
+# Writes confirmed on hardware (value accepted, read back, effect observed).
+# The other numeric parameters share the encoding but were only read.
+PARAMETERS_WRITE_VERIFIED = frozenset({1, 9, 10, 13})
+
+# Choice values seen on hardware. Only the listed value of each parameter was
+# observed; the remaining options of the app are not mapped yet.
+PARAMETER_CHOICES = {
+    "limit_setpoint": {2: "yes"},
+    "display_switch_off": {5: "never"},
+    "controller_type": {1: "pwm"},
+    "contact_type": {2: "currentless_closed"},
+    "external_input": {1: "eco"},
+}
+
+
+def parameter_read(index, destination=0x0201):
+    """Read one parameter of channel 1: property D1, service 01."""
+    if not 1 <= index <= 255:
+        raise ValueError("Parameter index must be between 1 and 255")
+    apdu = bytes.fromhex("02c700d10001030001") + bytes([index])
+    return bytes.fromhex("11000400fff0") + struct.pack(">HB", destination, len(apdu) - 1) + apdu
+
+
+def parameter_write(index, value, destination=0x0201):
+    """Write one parameter of channel 1: property D1, service 81."""
+    if not 1 <= index <= 255:
+        raise ValueError("Parameter index must be between 1 and 255")
+    body = struct.pack(">HB", 1, index) + value
+    apdu = bytes.fromhex("02c700d10081") + bytes([len(body)]) + body
+    return bytes.fromhex("11000400fff0") + struct.pack(">HB", destination, len(apdu) - 1) + apdu
+
+
+def encode_knx_float(value):
+    """Encode a KNX 2-byte float (DPT 9) with 0.01 resolution."""
+    mantissa, exponent = int(math.floor(value * 100 + 0.5)), 0
+    while not -2048 <= mantissa <= 2047:
+        mantissa = int(math.floor(mantissa / 2 + 0.5))
+        exponent += 1
+    if exponent > 15:
+        raise ValueError("Value does not fit a KNX float")
+    return struct.pack(">H", (0x8000 if mantissa < 0 else 0) | (exponent << 11) | (mantissa & 0x7FF))
+
+
+def decode_parameter(index, raw):
+    """Decode a parameter value; unknown indexes and kinds stay bytes."""
+    name, kind, _low, _high = PARAMETERS.get(index, (None, "raw", None, None))
+    if kind == "temperature" and len(raw) == 2:
+        return round(knx_float(raw), 2)
+    if kind == "percent" and len(raw) == 1:
+        return int(raw[0] * 100 / 255 + 0.5)
+    if kind == "seconds" and len(raw) == 2:
+        return int.from_bytes(raw, "big")
+    if kind == "choice" and len(raw) == 1:
+        return PARAMETER_CHOICES.get(name, {}).get(raw[0], raw[0])
+    return bytes(raw)
+
+
+def encode_parameter(index, value):
+    """Encode and range-check a value for a numeric parameter."""
+    if index not in PARAMETERS:
+        raise ValueError(f"Parameter {index} is not known")
+    name, kind, low, high = PARAMETERS[index]
+    if kind not in ("temperature", "percent", "seconds"):
+        raise ValueError(f"Parameter {name} has no verified encoding; write raw bytes instead")
+    if not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f"Parameter {name} must be between {low} and {high}")
+    if kind == "temperature":
+        return encode_knx_float(value)
+    if kind == "percent":
+        return bytes([int(value * 255 / 100 + 0.5)])
+    return struct.pack(">H", int(value))
+
+
 def function_reply(plaintext):
     if not plaintext or plaintext[0] & 3 != 3:
         return None
@@ -745,6 +845,66 @@ class Thermostat:
         """
         async with self._lock:
             return await self._write_input(6, b"\x01" if on else b"\x00")
+
+    async def read_parameter_raw(self, index):
+        """Read one parameter; return (value bytes, further indexes follow)."""
+        async with self._lock:
+            reply = await self._request(
+                parameter_read(index, self.destination), index, "0xd1", "0x01", reject_errors=False
+            )
+        if reply["result_code"] & 128:
+            raise ReadbackError(f"Parameter {index} read rejected: {reply['result_name']}")
+        return bytes.fromhex(reply["value"]), reply["result_code"] == 2
+
+    async def read_parameter(self, index):
+        """Read and decode one parameter (see PARAMETERS)."""
+        raw, _more = await self.read_parameter_raw(index)
+        return decode_parameter(index, raw)
+
+    async def read_parameters(self, limit=64):
+        """Read the whole parameter list of channel 1 as {name: value}.
+
+        The device flags every index but the last with FurtherIndexesAvailable.
+        Indexes without an entry in PARAMETERS are returned as parameter_<n>.
+        """
+        values = {}
+        for index in range(1, limit + 1):
+            raw, more = await self.read_parameter_raw(index)
+            name = PARAMETERS[index][0] if index in PARAMETERS else f"parameter_{index}"
+            values[name] = decode_parameter(index, raw)
+            if not more:
+                break
+        return values
+
+    async def write_parameter(self, parameter, value, *, allow_unverified=False):
+        """Write one parameter by name or index, then read it back.
+
+        Numbers are range-checked and encoded by kind. Pass bytes to write a
+        raw value. Anything outside PARAMETERS_WRITE_VERIFIED, and every raw
+        write, needs allow_unverified=True: those writes were not confirmed on
+        hardware and a wrong value may change how the thermostat regulates.
+        """
+        if isinstance(parameter, str):
+            matches = [i for i, entry in PARAMETERS.items() if entry[0] == parameter]
+            if not matches:
+                raise ValueError(f"Unknown parameter {parameter}")
+            index = matches[0]
+        else:
+            index = parameter
+        raw_write = isinstance(value, (bytes, bytearray))
+        encoded = bytes(value) if raw_write else encode_parameter(index, value)
+        if (raw_write or index not in PARAMETERS_WRITE_VERIFIED) and not allow_unverified:
+            raise ValueError(f"Writing parameter {index} is not verified on hardware")
+        async with self._lock:
+            await self._request(
+                parameter_write(index, encoded, self.destination), index, "0xd1", "0x81"
+            )
+        stored, _more = await self.read_parameter_raw(index)
+        if stored != encoded:
+            raise ReadbackError(
+                f"Parameter {index} reads back {stored.hex()} after writing {encoded.hex()}"
+            )
+        return decode_parameter(index, stored)
 
     async def listen(self, seconds):
         deadline = asyncio.get_running_loop().time() + seconds
